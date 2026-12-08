@@ -110,11 +110,13 @@ function Stage({ meIdx, partnerName, children }: { meIdx: number; partnerName: s
 function LiveReadout() {
   const live = useBoothStatus().live;
   if (!live) return <div className="live-readout">live: waiting…</div>;
-  const d = live.delay;
+  const d = live.shown ?? live.delay;
   const tone = d === null ? '' : d < 250 ? 'good' : d < 500 ? 'ok' : 'bad';
+  const ms = (v: number | null) => (v === null ? '–' : `${v} ms`);
   return (
     <div className={`live-readout ${tone}`}>
-      delay {d === null ? '–' : `${d} ms`} · in {live.fps} fps · out {live.sendFps} fps · rtt {live.rtt ?? '–'} ms
+      on screen {ms(live.shown)} (arrives {ms(live.delay)}) · in {live.fps} fps · out {live.sendFps} fps · rtt {ms(live.rtt)}
+      {' '}· work {ms(live.work)}{live.lite ? ` · lite ${live.lite}` : ''}
     </div>
   );
 }

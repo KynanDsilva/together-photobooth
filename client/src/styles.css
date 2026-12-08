@@ -288,7 +288,7 @@ h1, h2, h3 { font-family: var(--display); font-weight: 400; margin: 0; letter-sp
 .live-readout {
   position: absolute; left: 10px; top: 10px; z-index: 2; pointer-events: none;
   font: 600 11px/1.2 ui-monospace, Menlo, Consolas, monospace; color: #fff;
-  background: rgba(40, 28, 36, 0.72); padding: 4px 8px; border-radius: 8px;
+  background: rgba(40, 28, 36, 0.72); padding: 4px 8px; border-radius: 8px; max-width: calc(100% - 20px);
 }
 .live-readout.good { box-shadow: inset 3px 0 0 #3fbf84; }
 .live-readout.ok { box-shadow: inset 3px 0 0 #f5c94c; }

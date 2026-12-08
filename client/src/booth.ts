@@ -2,7 +2,8 @@ import {
   BIN, FLAG_MASK, PHOTO, PHOTO_HEADER, PREVIEW, PREVIEW_HEADER, fireAt, shotIndex, type ShotPlan,
 } from '@together/shared';
 import { cameraErrorText, hasSecondCamera, openCamera, type Camera, type Facing } from './media/camera';
-import { ctx2d, decodeLayer, encodeJpeg, layerFromPixels, makeCanvas, pack, type PersonLayer } from './media/frames';
+import { ctx2d, encodeJpeg, layerFromPixels, makeCanvas, pack, type PersonLayer } from './media/frames';
+import { LiveDecoder } from './media/liveDecoder';
 import { refineMask, steadyMask } from './media/refine';
 import {
   PHOTO_MODEL_URL, loadPhotoSegmenter, loadSegmenters, multiclassPersonMask, resultToMask,
@@ -24,10 +25,13 @@ export type BoothStatus = {
   live: LiveStats | null;
 };
 export type LiveStats = {
-  delay: number | null; // ms from my partner's camera to my screen (median of the last second)
+  delay: number | null; // ms from my partner's camera until their frame reaches me (median, last second)
+  shown: number | null; // ms from my partner's camera until their frame is on my screen (decoded)
   fps: number; // partner frames received per second
   sendFps: number; // frames I sent per second
   rtt: number | null; // my frames' quickest there-and-back time recently, ms
+  work: number | null; // my device's main-thread time per live frame (grab + cut-out + pack), ms
+  lite: number; // 0 = full live quality; 1 = cut-out every other frame; 2 = also a smaller picture
 };
 
 /** `?debug=1` once shows the live-delay readout in the booth (remembered; `?debug=0` hides it). */
@@ -41,6 +45,13 @@ export const showLiveDebug = (() => {
 /** Frames may be "in flight" this much longer than the quickest recent round trip before I pause. */
 const QUEUE_SLACK_MS = 90;
 const MAX_IN_FLIGHT = 8;
+/**
+ * A live frame should leave room in its ~83 ms slot (12 fps) for decoding my partner's picture,
+ * drawing, and the network. Above this much work per frame, step down a level (see `lite`).
+ */
+const WORK_BUDGET_MS = 40;
+/** Live picture size at the lightest level (full size is PREVIEW.long). */
+const LITE_LONG = 240;
 
 const PREF_KEY = 'together.cutout';
 
@@ -79,6 +90,7 @@ class Booth {
   private selfCanvas: HTMLCanvasElement | null = null;
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
   private encoding = false;
+  private encodingAt = 0;
   private decoding = false;
   private pending: Uint8Array | null = null;
   private segTimes: number[] = [];
@@ -88,6 +100,15 @@ class Booth {
   private steady: Uint8ClampedArray | null = null;
   private refineLive = true;
   private refineTimes: number[] = [];
+  // a slow device does less live work: 1 = cut out every other frame (reusing the last outline),
+  // 2 = also a smaller live picture. Photos are never affected.
+  private lite = 0;
+  private lastMask: Uint8ClampedArray | null = null;
+  private tickNo = 0;
+  private workTimes: number[] = [];
+  private workAll: number[] = []; // this second, for the readout
+  private decoder = new LiveDecoder();
+  private shownAges: number[] = [];
   private shotTimers: ReturnType<typeof setTimeout>[] = [];
   private scheduledTake = -1;
   private listeners = new Set<() => void>();
@@ -228,7 +249,9 @@ class Booth {
   private tick() {
     const v = this.cam?.video;
     if (!v || v.readyState < 2 || !v.videoWidth) return;
-    const k = PREVIEW.long / Math.max(v.videoWidth, v.videoHeight);
+    const started = performance.now();
+    const long = this.lite >= 2 ? LITE_LONG : PREVIEW.long;
+    const k = long / Math.max(v.videoWidth, v.videoHeight);
     const w = Math.round(v.videoWidth * k), h = Math.round(v.videoHeight * k);
     if (this.grab.width !== w || this.grab.height !== h) {
       this.grab.width = w;
@@ -240,26 +263,46 @@ class Booth {
     const img = gc.getImageData(0, 0, w, h);
 
     let mask: Uint8ClampedArray | null = null;
-    if (this.cutoutActive) {
+    const reuse = this.lite >= 1 && (this.tickNo++ & 1) === 1 && this.lastMask?.length === w * h;
+    if (this.cutoutActive && reuse) {
+      mask = this.lastMask; // people move little in 1/12 s; the outline from the last frame still fits
+    } else if (this.cutoutActive) {
       const t = performance.now();
       const r = this.seg!.video.segmentForVideo(this.grab, t);
       mask = resultToMask(r);
       r.close();
       this.noteSegTime(performance.now() - t);
       if (mask && mask.length !== w * h) mask = null;
-    }
-    if (mask) {
-      this.steady = steadyMask(mask, this.steady);
-      mask = this.steady;
-      if (this.refineLive) {
-        const t = performance.now();
-        mask = refineMask(img.data, mask, w, h);
-        this.noteRefineTime(performance.now() - t);
+      if (mask) {
+        this.steady = steadyMask(mask, this.steady);
+        mask = this.steady;
+        if (this.refineLive) {
+          const t2 = performance.now();
+          mask = refineMask(img.data, mask, w, h);
+          this.noteRefineTime(performance.now() - t2);
+        }
       }
-    } else this.steady = null;
+    }
+    if (!mask) this.steady = null;
+    this.lastMask = mask;
     this.sendPreview(w, h, mask, capturedAt);
     this.self = layerFromPixels(img, mask, this.selfCanvas, 2);
     this.selfCanvas = this.self.canvas;
+    this.noteWork(performance.now() - started);
+  }
+
+  /** Too much main-thread work per live frame on this device? Do less (one step at a time). */
+  private noteWork(ms: number) {
+    this.workAll.push(ms);
+    if (!this.cutoutActive || this.lite >= 2) return;
+    this.workTimes.push(ms);
+    if (this.workTimes.length < 24) return;
+    const sorted = [...this.workTimes].sort((a, b) => a - b);
+    this.workTimes = [];
+    const median = sorted[sorted.length >> 1];
+    if (median <= WORK_BUDGET_MS) return;
+    this.lite++;
+    if (import.meta.env.DEV) console.debug(`live work ${median.toFixed(0)} ms/frame: lighter live mode ${this.lite}`);
   }
 
   /**
@@ -311,12 +354,15 @@ class Booth {
   }
 
   private sendPreview(w: number, h: number, mask: Uint8ClampedArray | null, capturedAt: number) {
+    // Watchdog: an encode that never calls back (a busy or reset GPU process) must not stop the live picture for good.
+    if (this.encoding && performance.now() - this.encodingAt > 1000) this.encoding = false;
     if (this.encoding || net.status !== 'open' || net.buffered > 64 * 1024) return;
     const s = useStore.getState();
     const me = myIndexOf(s);
     if (!s.room?.players.some((p, i) => i !== me && p.connected)) return; // nobody to send to
     if (!this.pathClear(performance.now())) return;
     this.encoding = true;
+    const at = (this.encodingAt = performance.now());
     const packed = pack(this.grab, w, h, mask);
     encodeJpeg(packed, PREVIEW.quality)
       .then(async (blob) => {
@@ -331,7 +377,9 @@ class Booth {
         net.sendBin(out);
       })
       .catch(() => undefined)
-      .finally(() => (this.encoding = false));
+      .finally(() => {
+        if (this.encodingAt === at) this.encoding = false; // not if the watchdog already moved on
+      });
   }
 
   /** My partner confirmed one of my frames. Acks arrive in order, so any older unconfirmed ones are gone. */
@@ -347,27 +395,29 @@ class Booth {
   private publishStats(now: number) {
     const secs = this.statsAt ? (now - this.statsAt) / 1000 : 1;
     this.statsAt = now;
-    const ages = this.ages.sort((a, b) => a - b);
+    const med = (a: number[]) => (a.length ? Math.round([...a].sort((x, y) => x - y)[a.length >> 1]) : null);
     const live: LiveStats = {
-      delay: ages.length ? Math.round(ages[ages.length >> 1]) : null,
-      fps: Math.round(ages.length / secs),
+      delay: med(this.ages),
+      shown: med(this.shownAges),
+      fps: Math.round(this.ages.length / secs),
       sendFps: Math.round(this.sent / secs),
       rtt: this.rtts.length ? Math.round(Math.min(...this.rtts)) : null,
+      work: med(this.workAll),
+      lite: this.lite,
     };
     this.ages = [];
+    this.shownAges = [];
+    this.workAll = [];
     this.sent = 0;
     const was = this.status.live;
-    if (!was || was.delay !== live.delay || was.fps !== live.fps || was.sendFps !== live.sendFps || was.rtt !== live.rtt)
-      this.set({ live });
+    if (!was || (Object.keys(live) as (keyof LiveStats)[]).some((k) => was[k] !== live[k])) this.set({ live });
   }
 
   /** My partner's live frame arrived: confirm it at once (flow control), note its age, show the newest. */
   onPreview(u8: Uint8Array) {
     if (u8.length <= PREVIEW_HEADER) return;
     net.sendBin(new Uint8Array([BIN.PREVIEW_ACK, u8[3]]));
-    const stamp = new DataView(u8.buffer, u8.byteOffset).getUint32(4, true);
-    const age = ((net.serverNow() >>> 0) - stamp) >>> 0;
-    this.ages.push(age > 0x7fffffff ? 0 : age); // a hair below zero = clocks a few ms apart
+    this.ages.push(ageOf(u8));
     this.decodeLatest(u8);
   }
 
@@ -378,10 +428,12 @@ class Booth {
       return;
     }
     this.decoding = true;
-    decodeLayer(new Blob([u8.slice(PREVIEW_HEADER)], { type: 'image/jpeg' }), u8[1], 2)
+    this.decoder
+      .decode(u8.subarray(PREVIEW_HEADER), u8[1], 2)
       .then((l) => {
         this.partner = l;
         this.partnerAt = performance.now();
+        this.shownAges.push(ageOf(u8)); // drawn on the next animation frame
       })
       .catch(() => undefined)
       .finally(() => {
@@ -494,6 +546,13 @@ class Booth {
     this.status = { ...this.status, ...p };
     this.listeners.forEach((f) => f());
   }
+}
+
+/** How old a live frame is now: its capture stamp (server clock) to my server clock, ms. */
+function ageOf(u8: Uint8Array) {
+  const stamp = new DataView(u8.buffer, u8.byteOffset).getUint32(4, true);
+  const age = ((net.serverNow() >>> 0) - stamp) >>> 0;
+  return age > 0x7fffffff ? 0 : age; // a hair below zero = clocks a few ms apart
 }
 
 export const booth = new Booth();
