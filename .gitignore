@@ -1,0 +1,12 @@
+node_modules/
+client/dist/
+client/public/mediapipe/
+client/public/models/
+.wrangler/
+server/.wrangler/
+*.log
+.DS_Store
+.env*
+.dev.vars*
+client/certs/
+*.pem

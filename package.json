@@ -1,0 +1,23 @@
+{
+  "name": "together-booth",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "shared",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,client -c magenta,cyan \"npm run dev -w server\" \"npm run dev -w client\"",
+    "dev:phone": "concurrently --kill-others-on-fail -n server,client,phone -c magenta,cyan,yellow \"npm run dev -w server\" \"npm run dev:https -w client\" \"node scripts/phone-url.mjs\"",
+    "build": "npm run build -w client",
+    "deploy": "npm run build && npm run deploy -w server",
+    "test": "vitest run",
+    "typecheck": "tsc -p client --noEmit && tsc -p server --noEmit"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

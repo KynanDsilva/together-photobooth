@@ -1,0 +1,497 @@
+import {
+  BIN, FLAG_MASK, PHOTO, PHOTO_HEADER, PREVIEW, PREVIEW_HEADER, fireAt, type ShotPlan,
+} from '@together/shared';
+import { cameraErrorText, hasSecondCamera, openCamera, type Camera, type Facing } from './media/camera';
+import { ctx2d, decodeLayer, encodeJpeg, layerFromPixels, makeCanvas, pack, type PersonLayer } from './media/frames';
+import { refineMask, steadyMask } from './media/refine';
+import {
+  PHOTO_MODEL_URL, loadPhotoSegmenter, loadSegmenters, multiclassPersonMask, resultToMask,
+  type Delegate, type PhotoSegmenter, type Segmenters,
+} from './media/segment';
+import { shutter } from './media/sound';
+import { net } from './net/net';
+import { photos } from './photos';
+import { myIndexOf, useStore } from './store';
+
+export type BoothStatus = {
+  camera: 'off' | 'starting' | 'on' | 'error';
+  cameraError: string | null;
+  seg: 'off' | 'loading' | 'ready' | 'failed';
+  slow: boolean; // segmentation too slow on this device → plain window instead of cut-out
+  cutoutPref: boolean;
+  canFlip: boolean;
+  /** Live-picture health, refreshed once a second (null until frames flow). */
+  live: LiveStats | null;
+};
+export type LiveStats = {
+  delay: number | null; // ms from my partner's camera to my screen (median of the last second)
+  fps: number; // partner frames received per second
+  sendFps: number; // frames I sent per second
+  rtt: number | null; // my frames' quickest there-and-back time recently, ms
+};
+
+/** `?debug=1` once shows the live-delay readout in the booth (remembered; `?debug=0` hides it). */
+export const showLiveDebug = (() => {
+  const q = new URLSearchParams(location.search).get('debug');
+  if (q === '1') localStorage.setItem('together.debug', '1');
+  if (q === '0') localStorage.removeItem('together.debug');
+  return localStorage.getItem('together.debug') === '1';
+})();
+
+/** Frames may be "in flight" this much longer than the quickest recent round trip before I pause. */
+const QUEUE_SLACK_MS = 90;
+const MAX_IN_FLIGHT = 8;
+
+const PREF_KEY = 'together.cutout';
+
+/** One throwaway run, so shader compilation and buffer setup don't happen during a shoot. */
+function warmUp(seg: { segment(img: HTMLCanvasElement): { close(): void } }) {
+  try {
+    const c = makeCanvas(640, 480);
+    const x = ctx2d(c);
+    x.fillStyle = '#c99';
+    x.fillRect(0, 0, 640, 480);
+    seg.segment(c).close();
+  } catch {
+    // a failed warm-up only means the first real photo is slower
+  }
+}
+
+/**
+ * Everything camera-side for the booth: the live loop (grab → segment → my layer + preview to my
+ * partner), decoding my partner's preview, and firing the synchronised full-resolution shots.
+ */
+class Booth {
+  status: BoothStatus = {
+    camera: 'off', cameraError: null, seg: 'off', slow: false,
+    cutoutPref: localStorage.getItem(PREF_KEY) !== '0', canFlip: false, live: null,
+  };
+  self: PersonLayer | null = null;
+  partner: PersonLayer | null = null;
+  partnerAt = 0;
+
+  private cam: Camera | null = null;
+  private facing: Facing = 'user';
+  private seg: Segmenters | null = null;
+  private photoSeg: PhotoSegmenter | null = null; // the detailed model, once loaded (photos only)
+  private photoSegTried = false;
+  private grab = makeCanvas(1, 1);
+  private selfCanvas: HTMLCanvasElement | null = null;
+  private loopTimer: ReturnType<typeof setTimeout> | null = null;
+  private encoding = false;
+  private decoding = false;
+  private pending: Uint8Array | null = null;
+  private segTimes: number[] = [];
+  private segFrames = 0;
+  private triedCpu = false;
+  // live cut-out polish: blend masks across frames, and re-fit edges unless this device is too slow
+  private steady: Uint8ClampedArray | null = null;
+  private refineLive = true;
+  private refineTimes: number[] = [];
+  private shotTimers: ReturnType<typeof setTimeout>[] = [];
+  private scheduledRun = -1;
+  private listeners = new Set<() => void>();
+  // live-picture flow control and stats
+  private frameId = 0;
+  private inFlight = new Map<number, number>(); // frame id → performance.now() when sent
+  private rtts: number[] = []; // recent round trips (send → partner's ack back), ms
+  private ages: number[] = []; // partner frames' camera-to-me delay this second, ms
+  private sent = 0;
+  private statsAt = 0;
+  private starting: Promise<void> | null = null;
+
+  // ------------------------------------------------------------ lifecycle
+  start() {
+    this.starting ??= this.doStart().finally(() => (this.starting = null));
+    return this.starting;
+  }
+
+  private async doStart() {
+    if (this.cam) return;
+    this.set({ camera: 'starting', cameraError: null });
+    try {
+      this.cam = await openCamera(this.facing);
+      this.set({ camera: 'on', canFlip: await hasSecondCamera() });
+    } catch (e) {
+      this.set({ camera: 'error', cameraError: cameraErrorText(e) });
+      return;
+    }
+    if (this.status.cutoutPref) void this.loadSeg().then(() => this.loadPhotoSeg());
+    this.loop();
+  }
+
+  stop() {
+    if (this.loopTimer) clearTimeout(this.loopTimer);
+    this.loopTimer = null;
+    this.cancelShots();
+    this.cam?.stop();
+    this.cam = null;
+    this.self = null;
+    this.partner = null;
+    this.inFlight.clear();
+    this.rtts = [];
+    this.ages = [];
+    this.set({ camera: 'off', live: null });
+  }
+
+  async flip() {
+    if (!this.cam) return;
+    this.facing = this.facing === 'user' ? 'environment' : 'user';
+    this.cam.stop();
+    this.cam = null;
+    try {
+      this.cam = await openCamera(this.facing);
+    } catch (e) {
+      this.set({ camera: 'error', cameraError: cameraErrorText(e) });
+    }
+  }
+
+  setCutout(on: boolean) {
+    localStorage.setItem(PREF_KEY, on ? '1' : '0');
+    this.segTimes = [];
+    this.segFrames = 0;
+    this.set({ cutoutPref: on, slow: false });
+    if (on && (this.status.seg === 'off' || this.status.seg === 'failed')) void this.loadSeg();
+  }
+
+  /** Cut out the live preview? */
+  get cutoutActive() {
+    return this.status.cutoutPref && !this.status.slow && this.status.seg === 'ready' && !!this.seg;
+  }
+  /** Cut out the real photos? One full-res cut-out per shot is affordable even where the live one isn't. */
+  get cutoutForShots() {
+    return this.status.cutoutPref && this.status.seg === 'ready' && !!this.seg;
+  }
+
+  /**
+   * Starts fetching the detailed photo model early (while you pick a layout and theme), so the
+   * 16 MB download doesn't compete with the live picture later. Only warms the browser cache.
+   */
+  prefetchPhotoModel() {
+    if (this.photoSegTried || !this.status.cutoutPref) return;
+    this.photoSegTried = true;
+    void fetch(PHOTO_MODEL_URL, { priority: 'low' } as RequestInit).catch(() => undefined);
+  }
+
+  /**
+   * Loads the detailed model for photos once the live one is running; photos use the live one
+   * until then. Setting a model up and its first run block the page for a moment (seconds on a weak
+   * device), which would delay shot timers, so this never happens while a shoot is on.
+   */
+  private async loadPhotoSeg() {
+    if (this.photoSeg || !this.seg) return;
+    try {
+      await this.whenNotShooting();
+      const ps = await loadPhotoSegmenter();
+      await this.whenNotShooting();
+      const t = performance.now();
+      warmUp(ps.seg);
+      this.photoSeg = ps;
+      if (import.meta.env.DEV) console.debug(`detailed photo model on ${ps.delegate}, warmed up in ${(performance.now() - t).toFixed(0)} ms`);
+    } catch (e) {
+      console.warn('detailed photo model unavailable; photos use the live model', e);
+    }
+  }
+
+  private async whenNotShooting() {
+    while (this.cam && (useStore.getState().room?.shoot || this.shotTimers.length))
+      await new Promise((r) => setTimeout(r, 500));
+  }
+
+  private async loadSeg(only?: Delegate) {
+    this.set({ seg: 'loading' });
+    try {
+      this.seg = await loadSegmenters(only);
+      warmUp(this.seg.image); // photo mode's first run is slow: get it out of the way before any shoot
+      this.segTimes = [];
+      this.set({ seg: 'ready' });
+      if (import.meta.env.DEV) console.debug(`segmentation on ${this.seg.delegate}`);
+    } catch (e) {
+      console.warn('segmentation unavailable', e);
+      this.set({ seg: 'failed' });
+    }
+  }
+
+  // ------------------------------------------------------------ live loop
+  private loop = () => {
+    const t0 = performance.now();
+    if (t0 - this.statsAt >= 1000) this.publishStats(t0);
+    try {
+      this.tick();
+    } catch (e) {
+      console.warn('booth tick', e);
+    }
+    const spent = performance.now() - t0;
+    this.loopTimer = setTimeout(this.loop, Math.max(4, 1000 / PREVIEW.fps - spent));
+  };
+
+  private tick() {
+    const v = this.cam?.video;
+    if (!v || v.readyState < 2 || !v.videoWidth) return;
+    const k = PREVIEW.long / Math.max(v.videoWidth, v.videoHeight);
+    const w = Math.round(v.videoWidth * k), h = Math.round(v.videoHeight * k);
+    if (this.grab.width !== w || this.grab.height !== h) {
+      this.grab.width = w;
+      this.grab.height = h;
+    }
+    const gc = ctx2d(this.grab, true);
+    gc.drawImage(v, 0, 0, w, h);
+    const capturedAt = net.serverNow();
+    const img = gc.getImageData(0, 0, w, h);
+
+    let mask: Uint8ClampedArray | null = null;
+    if (this.cutoutActive) {
+      const t = performance.now();
+      const r = this.seg!.video.segmentForVideo(this.grab, t);
+      mask = resultToMask(r);
+      r.close();
+      this.noteSegTime(performance.now() - t);
+      if (mask && mask.length !== w * h) mask = null;
+    }
+    if (mask) {
+      this.steady = steadyMask(mask, this.steady);
+      mask = this.steady;
+      if (this.refineLive) {
+        const t = performance.now();
+        mask = refineMask(img.data, mask, w, h);
+        this.noteRefineTime(performance.now() - t);
+      }
+    } else this.steady = null;
+    this.sendPreview(w, h, mask, capturedAt);
+    this.self = layerFromPixels(img, mask, this.selfCanvas, 2);
+    this.selfCanvas = this.self.canvas;
+  }
+
+  /**
+   * Too slow for a live preview? A weak or emulated GPU can be far slower than MediaPipe's CPU
+   * (wasm) path, so try that first; only if it is slow too fall back to an uncut live window.
+   */
+  private noteSegTime(ms: number) {
+    if (++this.segFrames <= 5) return; // warm-up frames compile shaders and allocate
+    this.segTimes.push(ms);
+    if (this.segTimes.length > 30) this.segTimes.shift();
+    if (this.segTimes.length < 12) return;
+    const avg = this.segTimes.reduce((a, b) => a + b, 0) / this.segTimes.length;
+    if (avg <= 90) return;
+    this.segTimes = [];
+    this.segFrames = 0;
+    if (this.seg?.delegate === 'GPU' && !this.triedCpu) {
+      this.triedCpu = true;
+      if (import.meta.env.DEV) console.debug(`GPU segmentation ${avg.toFixed(0)} ms/frame; trying CPU`);
+      void this.loadSeg('CPU');
+    } else this.set({ slow: true });
+  }
+
+  /**
+   * Send a frame only if the way to my partner is clear. Every frame is confirmed by my partner's
+   * phone; if the oldest unconfirmed one has been out noticeably longer than a normal round trip,
+   * frames are queuing somewhere (my upload, the server, their download) and anything I add now
+   * would arrive late. So I skip frames until the queue drains: fewer frames, but never old ones.
+   */
+  private pathClear(now: number) {
+    for (const [id, t] of this.inFlight) if (now - t > 3000) this.inFlight.delete(id); // lost (e.g. partner reloaded)
+    if (this.inFlight.size === 0) return true;
+    if (this.inFlight.size >= MAX_IN_FLIGHT) return false;
+    const base = this.rtts.length ? Math.min(...this.rtts) : 400;
+    let oldest = Infinity;
+    for (const t of this.inFlight.values()) oldest = Math.min(oldest, t);
+    return now - oldest < base + QUEUE_SLACK_MS;
+  }
+
+  /** Live edge re-fitting is a nicety: drop it (photos keep it) if it eats into the frame budget. */
+  private noteRefineTime(ms: number) {
+    this.refineTimes.push(ms);
+    if (this.refineTimes.length < 24) return;
+    const avg = this.refineTimes.reduce((a, b) => a + b, 0) / this.refineTimes.length;
+    this.refineTimes = [];
+    if (avg > 18) {
+      this.refineLive = false;
+      if (import.meta.env.DEV) console.debug(`live edge refinement off (${avg.toFixed(0)} ms/frame)`);
+    }
+  }
+
+  private sendPreview(w: number, h: number, mask: Uint8ClampedArray | null, capturedAt: number) {
+    if (this.encoding || net.status !== 'open' || net.buffered > 64 * 1024) return;
+    const s = useStore.getState();
+    const me = myIndexOf(s);
+    if (!s.room?.players.some((p, i) => i !== me && p.connected)) return; // nobody to send to
+    if (!this.pathClear(performance.now())) return;
+    this.encoding = true;
+    const packed = pack(this.grab, w, h, mask);
+    encodeJpeg(packed, PREVIEW.quality)
+      .then(async (blob) => {
+        const body = new Uint8Array(await blob.arrayBuffer());
+        const out = new Uint8Array(PREVIEW_HEADER + body.length);
+        const id = (this.frameId = (this.frameId + 1) & 0xff);
+        out.set([BIN.PREVIEW, mask ? FLAG_MASK : 0, 0xff, id]);
+        new DataView(out.buffer).setUint32(4, capturedAt >>> 0, true);
+        out.set(body, PREVIEW_HEADER);
+        this.inFlight.set(id, performance.now());
+        this.sent++;
+        net.sendBin(out);
+      })
+      .catch(() => undefined)
+      .finally(() => (this.encoding = false));
+  }
+
+  /** My partner confirmed one of my frames. Acks arrive in order, so any older unconfirmed ones are gone. */
+  onAck(u8: Uint8Array) {
+    const at = this.inFlight.get(u8[1]);
+    if (at === undefined) return;
+    const now = performance.now();
+    for (const [id, t] of this.inFlight) if (t <= at) this.inFlight.delete(id);
+    this.rtts.push(now - at);
+    if (this.rtts.length > 60) this.rtts.shift(); // ~5 s: adapts if the route changes
+  }
+
+  private publishStats(now: number) {
+    const secs = this.statsAt ? (now - this.statsAt) / 1000 : 1;
+    this.statsAt = now;
+    const ages = this.ages.sort((a, b) => a - b);
+    const live: LiveStats = {
+      delay: ages.length ? Math.round(ages[ages.length >> 1]) : null,
+      fps: Math.round(ages.length / secs),
+      sendFps: Math.round(this.sent / secs),
+      rtt: this.rtts.length ? Math.round(Math.min(...this.rtts)) : null,
+    };
+    this.ages = [];
+    this.sent = 0;
+    const was = this.status.live;
+    if (!was || was.delay !== live.delay || was.fps !== live.fps || was.sendFps !== live.sendFps || was.rtt !== live.rtt)
+      this.set({ live });
+  }
+
+  /** My partner's live frame arrived: confirm it at once (flow control), note its age, show the newest. */
+  onPreview(u8: Uint8Array) {
+    if (u8.length <= PREVIEW_HEADER) return;
+    net.sendBin(new Uint8Array([BIN.PREVIEW_ACK, u8[3]]));
+    const stamp = new DataView(u8.buffer, u8.byteOffset).getUint32(4, true);
+    const age = ((net.serverNow() >>> 0) - stamp) >>> 0;
+    this.ages.push(age > 0x7fffffff ? 0 : age); // a hair below zero = clocks a few ms apart
+    this.decodeLatest(u8);
+  }
+
+  /** Decodes one frame at a time and always skips to the newest. */
+  private decodeLatest(u8: Uint8Array) {
+    if (this.decoding) {
+      this.pending = u8;
+      return;
+    }
+    this.decoding = true;
+    decodeLayer(new Blob([u8.slice(PREVIEW_HEADER)], { type: 'image/jpeg' }), u8[1], 2)
+      .then((l) => {
+        this.partner = l;
+        this.partnerAt = performance.now();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.decoding = false;
+        const next = this.pending;
+        this.pending = null;
+        if (next) this.decodeLatest(next);
+      });
+  }
+
+  // ------------------------------------------------------------ the shoot
+  schedule(plan: ShotPlan) {
+    if (plan.run === this.scheduledRun) return;
+    this.cancelShots();
+    this.scheduledRun = plan.run;
+    for (let i = 0; i < plan.shots; i++) {
+      const ms = fireAt(plan, i) - net.serverNow();
+      if (ms < -1500) continue; // long gone (e.g. we reconnected mid-shoot)
+      this.shotTimers.push(setTimeout(() => void this.capture(i, plan), Math.max(0, ms)));
+    }
+  }
+
+  cancelShots() {
+    this.shotTimers.forEach(clearTimeout);
+    this.shotTimers = [];
+    this.scheduledRun = -1;
+  }
+
+  private async capture(shot: number, plan: ShotPlan) {
+    const v = this.cam?.video;
+    if (!v || !v.videoWidth) return;
+    const k = Math.min(1, PHOTO.long / Math.max(v.videoWidth, v.videoHeight));
+    const w = Math.round(v.videoWidth * k), h = Math.round(v.videoHeight * k);
+    const frame = makeCanvas(w, h);
+    ctx2d(frame).drawImage(v, 0, 0, w, h);
+    const skew = net.serverNow() - fireAt(plan, shot);
+    shutter();
+    if (import.meta.env.DEV) console.debug(`shot ${shot}: fired ${skew.toFixed(0)} ms from the plan`);
+
+    let mask: Uint8ClampedArray | null = null;
+    if (this.cutoutForShots) {
+      try {
+        mask = this.segmentPhoto(frame);
+        if (mask && mask.length !== w * h) mask = null;
+        if (mask) {
+          const t = performance.now();
+          mask = refineMask(ctx2d(frame, true).getImageData(0, 0, w, h).data, mask, w, h);
+          if (import.meta.env.DEV) console.debug(`shot ${shot}: edges refined in ${(performance.now() - t).toFixed(0)} ms`);
+        }
+      } catch (e) {
+        console.warn('segment shot', e);
+      }
+    }
+    const flags = mask ? FLAG_MASK : 0;
+    const blob = await encodeJpeg(pack(frame, w, h, mask), PHOTO.quality);
+    if (photos.run !== plan.run) return; // a retake started meanwhile
+    const me = myIndexOf(useStore.getState());
+    if (me < 0) return;
+    photos.put(me, shot, blob, flags);
+    await this.sendPhoto(shot, blob, flags);
+  }
+
+  /** The person mask for a photo: the detailed model if it's ready, else the live model's photo mode. */
+  private segmentPhoto(frame: HTMLCanvasElement): Uint8ClampedArray | null {
+    if (this.photoSeg) {
+      try {
+        const r = this.photoSeg.seg.segment(frame);
+        const m = multiclassPersonMask(r);
+        r.close();
+        if (m) return m;
+      } catch (e) {
+        console.warn('detailed photo model failed; using the live model', e);
+        this.photoSeg = null;
+      }
+    }
+    const r = this.seg!.image.segment(frame);
+    const m = resultToMask(r);
+    r.close();
+    return m;
+  }
+
+  /** The server asked again (it missed my photo); resend from what I kept. */
+  resend(shot: number) {
+    const me = myIndexOf(useStore.getState());
+    const p = photos.get(me, shot);
+    if (p) void this.sendPhoto(shot, p.blob, p.flags);
+  }
+
+  private async sendPhoto(shot: number, blob: Blob, flags: number) {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const cn = Math.max(1, Math.ceil(bytes.length / PHOTO.chunk));
+    for (let ci = 0; ci < cn; ci++) {
+      const part = bytes.subarray(ci * PHOTO.chunk, (ci + 1) * PHOTO.chunk);
+      const out = new Uint8Array(PHOTO_HEADER + part.length);
+      out.set([BIN.PHOTO, flags, shot, ci, cn, 0xff]);
+      out.set(part, PHOTO_HEADER);
+      net.sendBin(out);
+    }
+  }
+
+  // ------------------------------------------------------------ status for React
+  subscribe = (fn: () => void) => {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  };
+  getStatus = () => this.status;
+  private set(p: Partial<BoothStatus>) {
+    this.status = { ...this.status, ...p };
+    this.listeners.forEach((f) => f());
+  }
+}
+
+export const booth = new Booth();

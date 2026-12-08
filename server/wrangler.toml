@@ -1,0 +1,19 @@
+name = "together"
+main = "src/worker.ts"
+compatibility_date = "2026-11-01"
+
+# The built client is served from the same Worker, so one `npm run deploy` ships everything.
+[assets]
+directory = "../client/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "RoomDO"
+
+# SQLite-backed Durable Objects are the kind available on the Workers free plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomDO"]
