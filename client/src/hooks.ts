@@ -15,8 +15,13 @@ export async function buildSpec(room: RoomState, o: StripOverrides = {}): Promis
   const slots = await Promise.all(
     room.strip.map(async (shot) => {
       if (shot === null || !withPhotos) return null;
+      // The key must describe the photos these layers come from, so take it in the same instant.
+      // Taken after the await, a photo that landed meanwhile (all of them do, in a burst, after a
+      // reload) got the key while the cell was drawn without it, and the render cache kept that
+      // incomplete cell for good.
+      const key = photos.cellKey(shot);
       const people = await Promise.all([photos.layer(0, shot), photos.layer(1, shot)]);
-      return { key: photos.cellKey(shot), people: people as [typeof people[0], typeof people[1]] };
+      return { key, people: people as [typeof people[0], typeof people[1]] };
     }),
   );
   return {
