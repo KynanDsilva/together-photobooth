@@ -1,5 +1,5 @@
 import {
-  BIN, FLAG_MASK, PHOTO, PHOTO_HEADER, PREVIEW, PREVIEW_HEADER, fireAt, type ShotPlan,
+  BIN, FLAG_MASK, PHOTO, PHOTO_HEADER, PREVIEW, PREVIEW_HEADER, fireAt, shotIndex, type ShotPlan,
 } from '@together/shared';
 import { cameraErrorText, hasSecondCamera, openCamera, type Camera, type Facing } from './media/camera';
 import { ctx2d, decodeLayer, encodeJpeg, layerFromPixels, makeCanvas, pack, type PersonLayer } from './media/frames';
@@ -89,7 +89,7 @@ class Booth {
   private refineLive = true;
   private refineTimes: number[] = [];
   private shotTimers: ReturnType<typeof setTimeout>[] = [];
-  private scheduledRun = -1;
+  private scheduledTake = -1;
   private listeners = new Set<() => void>();
   // live-picture flow control and stats
   private frameId = 0;
@@ -394,9 +394,9 @@ class Booth {
 
   // ------------------------------------------------------------ the shoot
   schedule(plan: ShotPlan) {
-    if (plan.run === this.scheduledRun) return;
+    if (plan.take === this.scheduledTake) return;
     this.cancelShots();
-    this.scheduledRun = plan.run;
+    this.scheduledTake = plan.take;
     for (let i = 0; i < plan.shots; i++) {
       const ms = fireAt(plan, i) - net.serverNow();
       if (ms < -1500) continue; // long gone (e.g. we reconnected mid-shoot)
@@ -407,17 +407,19 @@ class Booth {
   cancelShots() {
     this.shotTimers.forEach(clearTimeout);
     this.shotTimers = [];
-    this.scheduledRun = -1;
+    this.scheduledTake = -1;
   }
 
-  private async capture(shot: number, plan: ShotPlan) {
+  /** Capture `i` of the plan (fills shot `shotIndex(plan, i)`: the same, unless redoing one shot). */
+  private async capture(i: number, plan: ShotPlan) {
+    const shot = shotIndex(plan, i);
     const v = this.cam?.video;
     if (!v || !v.videoWidth) return;
     const k = Math.min(1, PHOTO.long / Math.max(v.videoWidth, v.videoHeight));
     const w = Math.round(v.videoWidth * k), h = Math.round(v.videoHeight * k);
     const frame = makeCanvas(w, h);
     ctx2d(frame).drawImage(v, 0, 0, w, h);
-    const skew = net.serverNow() - fireAt(plan, shot);
+    const skew = net.serverNow() - fireAt(plan, i);
     shutter();
     if (import.meta.env.DEV) console.debug(`shot ${shot}: fired ${skew.toFixed(0)} ms from the plan`);
 

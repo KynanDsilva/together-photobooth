@@ -12,6 +12,7 @@ class PhotoStore {
   run = -1;
   version = 0;
   private photos = new Map<string, Photo>();
+  private takes = new Map<string, number>(); // bumps when a redone shot replaces a photo
   private parts = new Map<string, Partial>();
   private layers = new Map<string, Promise<PersonLayer | null>>();
   private listeners = new Set<() => void>();
@@ -21,6 +22,7 @@ class PhotoStore {
     if (run === this.run) return;
     this.run = run;
     this.photos.clear();
+    this.takes.clear();
     this.parts.clear();
     this.layers.clear();
     this.bump();
@@ -29,6 +31,7 @@ class PhotoStore {
   put(player: number, shot: number, blob: Blob, flags: number) {
     const key = `${player}:${shot}`;
     this.photos.set(key, { blob, flags });
+    this.takes.set(key, (this.takes.get(key) ?? 0) + 1);
     this.layers.delete(key);
     this.bump();
   }
@@ -71,7 +74,8 @@ class PhotoStore {
 
   /** Identifies a shot's current content for render caches. */
   cellKey(shot: number) {
-    return `${this.run}:${shot}:${this.has(0, shot) ? 1 : 0}${this.has(1, shot) ? 1 : 0}`;
+    const v = (p: number) => this.takes.get(`${p}:${shot}`) ?? 0;
+    return `${this.run}:${shot}:${v(0)}.${v(1)}`;
   }
 
   subscribe = (fn: () => void) => {

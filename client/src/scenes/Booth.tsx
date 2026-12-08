@@ -149,8 +149,14 @@ export function Booth() {
     <div className="scene">
       <SceneHead
         scene="BOOTH"
-        title={plan ? 'Smile!' : 'The booth'}
-        sub={plan ? `${plan.shots} shots · ${plan.delay}s each` : `You’re on the ${meIdx === 0 ? 'left' : 'right'}, ${partnerName} is on the ${meIdx === 0 ? 'right' : 'left'}.`}
+        title={plan ? 'Smile!' : room.retake ? (room.retake.shot !== null ? `Retake shot ${room.retake.shot + 1}` : 'Retake all shots') : 'The booth'}
+        sub={plan
+          ? (plan.only !== undefined ? `Redoing shot ${plan.only + 1} · ${plan.delay}s` : `${plan.shots} shots · ${plan.delay}s each`)
+          : room.retake
+            ? (room.retake.shot !== null
+              ? 'Just this one photo. Everything else stays as it is.'
+              : 'A whole new set. Your current photos stay until you both press Ready.')
+            : `You’re on the ${meIdx === 0 ? 'left' : 'right'}, ${partnerName} is on the ${meIdx === 0 ? 'right' : 'left'}.`}
       />
       {/* While shooting the stage takes the whole width; the controls only matter before. */}
       <div className={plan ? '' : 'split'}>
@@ -235,7 +241,7 @@ export function Booth() {
 
       {!plan && (
         <Bottom>
-          <button className="btn ghost" onClick={() => send({ t: 'back' })}>Back</button>
+          <button className="btn ghost" onClick={() => send({ t: 'back' })}>{room.retake ? 'Back to your photos' : 'Back'}</button>
           <button
             className={`btn ${me?.ready ? 'ghost' : ''}`}
             disabled={st.camera !== 'on' || !partner?.connected}

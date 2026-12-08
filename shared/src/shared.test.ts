@@ -20,7 +20,7 @@ describe('geometry', () => {
 
 describe('timing', () => {
   it('spaces shots by delay + gap', () => {
-    const p: ShotPlan = { run: 1, t0: 1000, delay: 3, gap: 2000, shots: 3, prompts: [] };
+    const p: ShotPlan = { run: 1, t0: 1000, delay: 3, gap: 2000, shots: 3, prompts: [], take: 1 };
     expect(countdownStart(p, 0)).toBe(1000);
     expect(fireAt(p, 0)).toBe(4000);
     expect(countdownStart(p, 1)).toBe(6000);

@@ -1,7 +1,7 @@
 import {
   BIN, CURSOR_KEY_MAX, CURSOR_KEY_RE, CURSOR_MIN_GAP_MS, FILTERS, LAYOUTS, PHOTO, PHOTO_HEADER, PLAYER_COLORS, PREVIEW_HEADER, ROOM_CAPACITY, SHOT_DELAYS,
   SHOT_GAP_MS, SHOT_GRACE_MS, SHOT_LEAD_MS, THEMES,
-  applyDecoPatch, cleanDecoItem, cleanDecoPatch, cleanName, decoFull, fireAt, isHexColor, pickPrompts, shotsFor, slotsFor,
+  applyDecoPatch, cleanDecoItem, cleanDecoPatch, cleanName, decoFull, fireAt, isHexColor, pickPrompts, shotIndex, shotsFor, slotsFor,
   type ClientMsg, type DecoItem, type DecoOp, type ErrorCode, type Player, type PlayerColor, type RoomState,
   type Scene, type ServerMsg, type ShotPlan,
 } from '@together/shared';
@@ -27,7 +27,7 @@ type Seat = {
   /** Cursor throttle: when the last cursor went out, and the newest one waiting for the gap. */
   cursorAt?: number; cursorNext?: ServerMsg | null; cursorTimer?: unknown;
 };
-type StoredPhoto = { chunks: (Uint8Array | null)[]; have: number; done: boolean };
+type StoredPhoto = { chunks: (Uint8Array | null)[]; have: number; done: boolean; take: number };
 
 const BACK: Partial<Record<Scene, Scene>> = {
   LAYOUT: 'NAMES', THEME: 'LAYOUT', BOOTH: 'THEME', FILTER: 'PICK', DECORATE: 'FILTER', DONE: 'DECORATE',
@@ -49,6 +49,8 @@ export class RoomLogic {
   private photos = new Map<string, StoredPhoto>(); // `${player}:${shot}`
   private photoBytes = 0;
   private plan: ShotPlan | null = null; // the last shoot's plan (outlives state.shoot for late photos)
+  private take = 0; // counts every shoot, single-shot retakes included
+  private setShots = 0; // shots in the current photo set (a single-shot retake keeps the set)
   private timer: unknown = null;
   private lastSeen = new Map<Conn, number>();
   private sweeper: unknown = null;
@@ -57,6 +59,7 @@ export class RoomLogic {
     this.state = {
       code, scene: 'LOBBY', players: [], layout: 'vertical', theme: 'strawberry', custom: { bg: null, fg: null },
       delay: 3, shoot: null, run: 0, got: [], strip: [null, null, null, null], filter: 'none', shotAt: null,
+      retake: null,
     };
   }
 
@@ -131,8 +134,15 @@ export class RoomLogic {
       case 'next':
         return this.next();
       case 'back': {
+        if (s.scene === 'BOOTH' && s.shoot) return;
+        if (s.scene === 'BOOTH' && s.retake) {
+          // Back out of a retake: nothing was deleted, so return to where it was started.
+          const from = s.retake.from;
+          s.retake = null;
+          return this.go(from);
+        }
         const to = BACK[s.scene];
-        if (!to || (s.scene === 'BOOTH' && s.shoot)) return;
+        if (!to) return;
         return this.go(to);
       }
       case 'layout':
@@ -203,12 +213,18 @@ export class RoomLogic {
         seat.cursorAt = now;
         return this.toPartner(seat, out);
       }
-      case 'retake':
-        if (!['PICK', 'FILTER', 'DECORATE', 'DONE'].includes(s.scene)) return;
-        this.resetShots();
-        this.deco = [];
-        this.broadcast({ t: 'deco', items: [] });
+      case 'retake': {
+        // Nothing is deleted here: photos, picks and decorations stay until the new shoot starts,
+        // so Back in the booth returns to them untouched.
+        if (!['PICK', 'FILTER', 'DECORATE', 'DONE'].includes(s.scene) || !this.plan) return;
+        let shot: number | null = null;
+        if (m.shot !== undefined) {
+          if (s.scene !== 'PICK' || !Number.isInteger(m.shot) || m.shot < 0 || m.shot >= this.setShots) return;
+          shot = m.shot;
+        }
+        s.retake = { from: s.scene, shot };
         return this.go('BOOTH');
+      }
     }
   }
 
@@ -230,8 +246,14 @@ export class RoomLogic {
       this.state.players.push(seat.player);
     }
     // A full room still lets someone take over a seat whose owner is gone (closed tab, new phone).
+    // Prefer the seat that was theirs: a reopened tab has a new session but the same saved name
+    // and colour. Otherwise a returning person could land in their partner's seat.
     if (!seat) {
-      seat = this.seats.find((x) => !x.conn);
+      const free = this.seats.filter((x) => !x.conn);
+      const name = cleanName(m.name).toLowerCase();
+      seat = (name && free.find((x) => x.player.name.toLowerCase() === name))
+        || free.find((x) => x.player.color === m.color)
+        || free[0];
       if (seat) seat.session = session;
     }
     if (!seat) {
@@ -287,17 +309,44 @@ export class RoomLogic {
   // ------------------------------------------------------------ the shoot
   private startShoot() {
     const s = this.state;
+    const t0 = this.clock.now() + SHOT_LEAD_MS;
+    const only = s.retake?.shot ?? null;
+    if (only !== null && this.plan && only < this.setShots) {
+      // Redo one shot: same photo set, same picks; the new photo replaces the old one when it lands.
+      const plan: ShotPlan = {
+        run: s.run, t0, delay: s.delay, gap: SHOT_GAP_MS, shots: 1, prompts: pickPrompts(1, this.rand),
+        take: ++this.take, only,
+      };
+      this.plan = plan;
+      s.shoot = plan;
+      s.got = this.seats.map((_, i) => s.got[i] ?? Array(this.setShots).fill(true));
+      for (const row of s.got) row[only] = false;
+      this.schedule(fireAt(plan, 0) - this.clock.now() + 3000, () => this.chaseMissing());
+      return;
+    }
+    // A whole new set: the old photos and decorations go now (not when Retake was pressed).
     const shots = shotsFor(s.layout);
     this.resetShots();
+    if (this.deco.length) {
+      this.deco = [];
+      this.broadcast({ t: 'deco', items: [] });
+    }
+    s.retake = null;
     const plan: ShotPlan = {
-      run: ++s.run, t0: this.clock.now() + SHOT_LEAD_MS, delay: s.delay, gap: SHOT_GAP_MS, shots,
-      prompts: pickPrompts(shots, this.rand),
+      run: ++s.run, t0, delay: s.delay, gap: SHOT_GAP_MS, shots, prompts: pickPrompts(shots, this.rand), take: ++this.take,
     };
     this.plan = plan;
+    this.setShots = shots;
     s.shoot = plan;
     s.got = this.seats.map(() => Array(shots).fill(false));
     s.shotAt = fireAt(plan, 0);
     this.schedule(fireAt(plan, shots - 1) - this.clock.now() + 3000, () => this.chaseMissing());
+  }
+
+  /** The shots the current plan is filling. */
+  private planShots() {
+    const p = this.plan!;
+    return [...Array(p.shots).keys()].map((i) => shotIndex(p, i));
   }
 
   /** After the last shot: ask for anything missing, then move on regardless after a grace period. */
@@ -305,22 +354,32 @@ export class RoomLogic {
     if (this.allPhotosIn()) return this.finishShoot();
     this.seats.forEach((seat, i) => {
       if (!seat.conn) return;
-      this.state.got[i]?.forEach((have, shot) => {
-        if (!have) this.send(seat.conn!, { t: 'need', shot });
-      });
+      for (const shot of this.planShots()) {
+        if (!this.state.got[i]?.[shot]) this.send(seat.conn!, { t: 'need', shot });
+      }
     });
     this.schedule(SHOT_GRACE_MS, () => this.finishShoot());
   }
 
   private allPhotosIn() {
-    return this.state.got.length === ROOM_CAPACITY && this.state.got.every((row) => row.every(Boolean));
+    const want = this.planShots();
+    return this.state.got.length === ROOM_CAPACITY && this.state.got.every((row) => want.every((k) => row[k]));
   }
 
   private finishShoot() {
     this.cancelTimer();
     const s = this.state;
     if (s.scene !== 'BOOTH' || !s.shoot) return;
+    const single = s.shoot.only !== undefined;
     s.shoot = null;
+    if (single) {
+      // The strip already points at the redone shot, so the new photo shows up in place.
+      const from = s.retake?.from ?? 'PICK';
+      s.retake = null;
+      this.refreshGot();
+      return this.go(from);
+    }
+    s.retake = null;
     const usable = [...Array(this.plan!.shots).keys()].filter((i) => s.got.some((row) => row[i]));
     s.strip = Array.from({ length: slotsFor(s.layout) }, (_, k) => usable[k] ?? null);
     this.go('PICK');
@@ -328,8 +387,20 @@ export class RoomLogic {
 
   private abortShoot() {
     this.cancelTimer();
-    this.resetShots();
+    if (this.state.shoot?.only !== undefined) {
+      // A single-shot redo was interrupted: keep every photo; whatever arrived already replaced the old one.
+      this.state.shoot = null;
+      this.refreshGot();
+    } else {
+      this.resetShots();
+    }
     for (const p of this.state.players) p.ready = false;
+  }
+
+  /** `got` from the photos actually held (after a single-shot redo ends early or late). */
+  private refreshGot() {
+    const s = this.state;
+    s.got = this.seats.map((_, i) => [...Array(this.setShots).keys()].map((k) => !!this.photos.get(`${i}:${k}`)?.done));
   }
 
   private resetShots() {
@@ -383,13 +454,20 @@ export class RoomLogic {
       const late = ['PICK', 'FILTER', 'DECORATE', 'DONE'].includes(s.scene) && s.got.length > 0;
       if (!plan || plan.run !== s.run || !(shooting || late)) return;
       const shot = u8[2], ci = u8[3], cn = u8[4];
-      if (shot >= plan.shots || cn === 0 || cn > 64 || ci >= cn) return;
+      if (shot >= this.setShots || cn === 0 || cn > 64 || ci >= cn) return;
+      if (plan.only !== undefined && shot !== plan.only) return;
       const key = `${me}:${shot}`;
       let p = this.photos.get(key);
+      if (p && p.take !== plan.take) {
+        // The first chunk of a redone shot replaces the old photo.
+        this.photoBytes -= p.chunks.reduce((n, c) => n + (c?.length ?? 0), 0);
+        this.photos.delete(key);
+        p = undefined;
+      }
       if (p?.done) return; // already complete; a resend after a "need" raced the original
       if (!p || p.chunks.length !== cn) {
         if (p) this.photoBytes -= p.chunks.reduce((n, c) => n + (c?.length ?? 0), 0);
-        p = { chunks: Array(cn).fill(null), have: 0, done: false };
+        p = { chunks: Array(cn).fill(null), have: 0, done: false, take: plan.take };
         this.photos.set(key, p);
       }
       if (p.chunks[ci]) return;

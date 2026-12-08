@@ -39,10 +39,21 @@ function ShotButton({ room, shot }: { room: RoomState; shot: number }) {
   };
   const missing = [0, 1].filter((p) => !room.got[p]?.[shot]).map((p) => room.players[p]?.name || 'someone');
   return (
-    <button className={`shot ${slot >= 0 ? 'on' : ''}`} data-cur={`shot:${shot}`} onClick={onClick} aria-pressed={slot >= 0} aria-label={`Shot ${shot + 1}`}>
-      {canvas ? <CanvasHost canvas={canvas} /> : <div className="placeholder">waiting for<br />{missing.join(' & ')}…</div>}
-      {slot >= 0 && <span className="badge">{slot + 1}</span>}
-    </button>
+    <div className="shot-wrap">
+      <button className={`shot ${slot >= 0 ? 'on' : ''}`} data-cur={`shot:${shot}`} onClick={onClick} aria-pressed={slot >= 0} aria-label={`Shot ${shot + 1}`}>
+        {canvas ? <CanvasHost canvas={canvas} /> : <div className="placeholder">waiting for<br />{missing.join(' & ')}…</div>}
+        {slot >= 0 && <span className="badge">{slot + 1}</span>}
+      </button>
+      {canvas && (
+        <button
+          className="redo"
+          data-cur={`redo:${shot}`}
+          title={`Retake shot ${shot + 1}`}
+          aria-label={`Retake shot ${shot + 1}`}
+          onClick={() => send({ t: 'retake', shot })}
+        >↻</button>
+      )}
+    </div>
   );
 }
 
@@ -53,7 +64,7 @@ export function Pick() {
   const filled = room.strip.filter((v) => v !== null).length;
   return (
     <div className="scene">
-      <SceneHead scene="PICK" title="Pick your favourites" sub={`Tap ${room.strip.length} shots for the strip. Tap again to take one out.`} />
+      <SceneHead scene="PICK" title="Pick your favourites" sub={`Tap ${room.strip.length} shots for the strip. Tap again to take one out. ↻ retakes just that photo.`} />
       <div className="split">
         <div className="shots">
           {[...Array(shots).keys()].map((i) => <ShotButton key={i} room={room} shot={i} />)}
@@ -63,7 +74,7 @@ export function Pick() {
         </div>
       </div>
       <Bottom>
-        <button className="btn ghost" onClick={() => confirm('Shoot all the photos again?') && send({ t: 'retake' })}>Retake</button>
+        <button className="btn ghost" onClick={() => confirm('Retake every photo? You can still go back from the booth before you both press Ready.') && send({ t: 'retake' })}>Retake all</button>
         <button className="btn" disabled={!filled} onClick={() => send({ t: 'next' })}>
           {filled < room.strip.length ? `Next (${filled}/${room.strip.length})` : 'Next: filter'}
         </button>

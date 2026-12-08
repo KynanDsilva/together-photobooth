@@ -44,9 +44,15 @@ export type ShotPlan = {
   t0: number; // server ms when shot 0's countdown starts
   delay: number; // seconds each countdown lasts
   gap: number; // ms between a shot and the next countdown
-  shots: number;
+  shots: number; // captures in this plan (1 when redoing a single shot)
   prompts: string[];
+  take: number; // bumps on every shoot, including single-shot retakes
+  only?: number; // set when redoing one shot: the shot index that capture 0 replaces
 };
+/** The shot index that capture `i` of a plan fills. */
+export const shotIndex = (p: ShotPlan, i: number) => p.only ?? i;
+/** A retake in progress: where Back returns to, and which shot is redone (null = all). */
+export type Retake = { from: Scene; shot: number | null };
 export const countdownStart = (p: ShotPlan, i: number) => p.t0 + i * (p.delay * 1000 + p.gap);
 export const fireAt = (p: ShotPlan, i: number) => countdownStart(p, i) + p.delay * 1000;
 
@@ -154,6 +160,7 @@ export type RoomState = {
   strip: (number | null)[]; // slot -> shot index
   filter: FilterKey;
   shotAt: number | null; // server ms of the first shot (footer date)
+  retake: Retake | null; // set in BOOTH after Retake, until that shoot finishes or Back is pressed
 };
 
 // ---------------------------------------------------------------- messages
@@ -174,7 +181,7 @@ export type ClientMsg =
   // Live pointer. `a` names the element it is over (see client/src/cursors.ts); x/y are fractions
   // of that element, mx/my fractions of <main> as a fallback. a === '' hides it. c = a click/tap.
   | { t: 'cursor'; a: string; x: number; y: number; mx: number; my: number; c?: boolean }
-  | { t: 'retake' };
+  | { t: 'retake'; shot?: number };
 
 export type ErrorCode = 'full' | 'bad' | 'limit';
 export type ServerMsg =

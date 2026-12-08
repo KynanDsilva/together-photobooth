@@ -235,4 +235,132 @@ describe('RoomLogic', () => {
     say(a, { t: 'cursor', a: '', x: 0, y: 0, mx: 0, my: 0 }); // hide
     expect(b.last('cursor')).toMatchObject({ a: '' });
   });
+
+  // ---------------------------------------------------------------- retakes (tester bugs)
+  /** Walks to PICK with every photo in; photo bytes carry `tag` so replacements can be told apart. */
+  function shootToPick() {
+    const t = setup();
+    const { room, a, b, say } = t;
+    say(a, { t: 'next' });
+    say(a, { t: 'next' });
+    say(a, { t: 'next' });
+    say(a, { t: 'ready', on: true });
+    say(b, { t: 'ready', on: true });
+    const plan = room.state.shoot!;
+    for (let i = 0; i < plan.shots; i++) {
+      room.message(a, photo(i));
+      room.message(b, photo(i));
+    }
+    expect(room.state.scene).toBe('PICK');
+    return { ...t, shots: plan.shots };
+  }
+  const tagged = (shot: number, tag: number) => {
+    const u = photo(shot);
+    u[PHOTO_HEADER] = tag;
+    return u;
+  };
+
+  it('retakes a single shot and keeps every other photo and the picks', () => {
+    const { room, a, b, say, shots } = shootToPick();
+    say(a, { t: 'slot', slot: 3, shot: 5 });
+    const strip = [...room.state.strip];
+    const run = room.state.run;
+    say(a, { t: 'retake', shot: 2 });
+    expect(room.state.scene).toBe('BOOTH');
+    expect(room.state.retake).toEqual({ from: 'PICK', shot: 2 });
+    say(a, { t: 'ready', on: true });
+    say(b, { t: 'ready', on: true });
+    const plan = room.state.shoot!;
+    expect(plan).toMatchObject({ shots: 1, only: 2, run });
+    expect(plan.prompts).toHaveLength(1);
+    // Another shot's photo is refused during a single redo.
+    room.message(a, tagged(0, 9));
+    expect(b.bin.at(-1)![PHOTO_HEADER]).not.toBe(9);
+    room.message(a, tagged(2, 7));
+    room.message(b, tagged(2, 7));
+    expect(room.state.scene).toBe('PICK');
+    expect(room.state.retake).toBeNull();
+    expect(room.state.strip).toEqual(strip);
+    expect(room.state.run).toBe(run);
+    expect(room.state.got.every((row) => row.length === shots && row.every(Boolean))).toBe(true);
+    // A reconnecting device gets the new shot 2 and the untouched others.
+    const a2 = new FakeConn();
+    say(a2, { t: 'hello', session: 'sa', tz: 'UTC' });
+    const replay = a2.bin.filter((u) => u[0] === BIN.PHOTO);
+    expect(replay).toHaveLength(shots * 2);
+    expect(replay.filter((u) => u[2] === 2).every((u) => u[PHOTO_HEADER] === 7)).toBe(true);
+  });
+
+  it('Back from the booth after a retake returns to the photos untouched', () => {
+    const { room, a, say, shots } = shootToPick();
+    const strip = [...room.state.strip];
+    say(a, { t: 'retake', shot: 1 });
+    say(a, { t: 'back' });
+    expect(room.state.scene).toBe('PICK');
+    expect(room.state.strip).toEqual(strip);
+    expect(room.state.retake).toBeNull();
+
+    say(a, { t: 'retake' }); // retake all, then change your mind
+    expect(room.state.retake).toEqual({ from: 'PICK', shot: null });
+    say(a, { t: 'back' });
+    expect(room.state.scene).toBe('PICK');
+    expect(room.state.got.every((row) => row.length === shots && row.every(Boolean))).toBe(true);
+    const a2 = new FakeConn();
+    say(a2, { t: 'hello', session: 'sa', tz: 'UTC' });
+    expect(a2.bin.filter((u) => u[0] === BIN.PHOTO)).toHaveLength(shots * 2);
+  });
+
+  it('a full retake clears photos and decorations only when the new shoot starts', () => {
+    const { room, a, b, say } = shootToPick();
+    say(a, { t: 'next' }); // FILTER
+    say(a, { t: 'next' }); // DECORATE
+    say(a, { t: 'deco', op: { op: 'add', item: { id: 'd1', type: 'sticker', k: 'heart', x: 0.5, y: 0.5, s: 0.2, r: 0 } } });
+    expect(room.decorations).toHaveLength(1);
+    say(a, { t: 'retake' });
+    expect(room.decorations).toHaveLength(1);
+    say(a, { t: 'back' });
+    expect(room.state.scene).toBe('DECORATE');
+    say(a, { t: 'retake' });
+    const run = room.state.run;
+    say(a, { t: 'ready', on: true });
+    say(b, { t: 'ready', on: true });
+    expect(room.state.run).toBe(run + 1);
+    expect(room.decorations).toHaveLength(0);
+    expect(room.state.retake).toBeNull();
+  });
+
+  it('a dropped connection during a single redo keeps every photo', () => {
+    const { room, a, b, say, shots } = shootToPick();
+    say(a, { t: 'retake', shot: 0 });
+    say(a, { t: 'ready', on: true });
+    say(b, { t: 'ready', on: true });
+    room.close(b);
+    expect(room.state.shoot).toBeNull();
+    expect(room.state.scene).toBe('BOOTH');
+    expect(room.state.got.every((row) => row.length === shots && row.every(Boolean))).toBe(true);
+    say(a, { t: 'back' });
+    expect(room.state.scene).toBe('PICK');
+  });
+
+  it('rejects bad single retakes', () => {
+    const { room, a, say, shots } = shootToPick();
+    for (const shot of [-1, shots, 1.5, '2']) {
+      say(a, { t: 'retake', shot });
+      expect(room.state.scene).toBe('PICK');
+    }
+  });
+
+  it('a returning person with a new tab gets their own seat back, not their partner’s', () => {
+    const { room, a, b, say } = setup();
+    room.close(b); // Ben's connection drops on the first screen
+    room.close(a); // Ana leaves too
+    const a2 = new FakeConn();
+    say(a2, { t: 'hello', session: 'new-tab', tz: 'UTC', name: 'ana ' }); // new session, saved name
+    expect(room.state.players.map((p) => [p.name, p.connected])).toEqual([['Ana', true], ['Ben', false]]);
+    const b2 = new FakeConn();
+    say(b2, { t: 'hello', session: 'other', tz: 'UTC', name: 'Ben' });
+    expect(room.state.players.map((p) => p.connected)).toEqual([true, true]);
+    expect(a2.last('welcome')!.you).toBe(room.state.players[0].id);
+    expect(b2.last('welcome')!.you).toBe(room.state.players[1].id);
+  });
 });
