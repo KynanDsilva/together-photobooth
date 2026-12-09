@@ -6,6 +6,7 @@ import {
 import { displayScale, useStrip } from '../hooks';
 import { applyOp, drawDeco, hitTest, textFont } from '../media/deco';
 import { FONT_FAMILY } from '../media/fonts';
+import { makeCanvas } from '../media/frames';
 import { uid } from '../media/random';
 import { loadStickers, stickerSrc } from '../media/stickers';
 import { send } from '../session';
@@ -39,24 +40,44 @@ export function Decorate() {
   const [text, setText] = useState('');
   const [font, setFont] = useState<DecoFont>('cute');
   const [textColor, setTextColor] = useState('#ff6f9a');
-  const [, setLoaded] = useState(0);
+  const [loaded, setLoaded] = useState(0);
 
   const decoRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const draft = useRef<Stroke | null>(null);
   const drag = useRef<{ id: string; ox: number; oy: number; sent: number } | null>(null);
+  // The finger/mouse/pen that started the current stroke or drag. Any other pointer (a second
+  // finger, a resting palm) is ignored until it lifts, so it can't join or restart the line.
+  const active = useRef<number | null>(null);
+  // Everything already on the strip, drawn once per change (not once per pointer move).
+  const layer = useRef<HTMLCanvasElement | null>(null);
+  const frame = useRef(0);
 
   useEffect(() => {
     void loadStickers(STICKERS).then(() => setLoaded((n) => n + 1));
   }, []);
 
+  /** Show the cached layer plus the stroke being drawn. Batched: at most once per screen frame. */
   const redraw = () => {
-    const c = decoRef.current?.getContext('2d');
-    if (!c) return;
-    const items = draft.current ? [...deco, draft.current] : deco;
-    drawDeco(c, items, Wd, Hd);
+    if (frame.current) return;
+    frame.current = requestAnimationFrame(() => {
+      frame.current = 0;
+      const c = decoRef.current?.getContext('2d');
+      if (!c || !layer.current) return;
+      c.clearRect(0, 0, Wd, Hd);
+      c.drawImage(layer.current, 0, 0);
+      if (draft.current) drawDeco(c, [draft.current], Wd, Hd, false); // an eraser rubs out the copy, same as the final strip
+    });
   };
-  useEffect(redraw);
+  useEffect(() => () => cancelAnimationFrame(frame.current), []);
+  // Rebuild the cached layer only when the decorations (or the size, or loaded stickers) change.
+  useEffect(() => {
+    const l = layer.current && layer.current.width === Wd && layer.current.height === Hd ? layer.current : makeCanvas(Wd, Hd);
+    layer.current = l;
+    drawDeco(l.getContext('2d')!, deco, Wd, Hd);
+    redraw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deco, Wd, Hd, loaded, base]);
 
   const sel = useMemo(
     () => deco.find((d): d is Sticker | TextItem => d.id === selected && d.type !== 'stroke') ?? null,
@@ -69,11 +90,12 @@ export function Decorate() {
   };
 
   const onDown = (e: RPointerEvent) => {
-    if (!base) return;
-    (e.target as Element).setPointerCapture?.(e.pointerId);
+    if (!base || active.current !== null) return; // already drawing/dragging with another pointer
     const { x, y } = norm(e);
     if (tool === 'crayon' || tool === 'eraser') {
       if (deco.filter((d) => d.type === 'stroke').length >= DECO_LIMITS.strokes) return toast('That’s a lot of doodles! Erase some first.');
+      active.current = e.pointerId;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
       draft.current = {
         id: uid(), type: 'stroke', color: tool === 'eraser' ? '#000000' : ink, erase: tool === 'eraser',
         w: tool === 'eraser' ? size * 2.2 : size, pts: [x, y],
@@ -85,12 +107,16 @@ export function Decorate() {
     const hit = hitTest(ctx, deco, x * Wd, y * Hd, Wd, Hd);
     if (hit) {
       setSelected(hit.id);
+      active.current = e.pointerId;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
       drag.current = { id: hit.id, ox: x - hit.x, oy: y - hit.y, sent: 0 };
       if (deco[deco.length - 1]?.id !== hit.id) sendOp({ op: 'update', id: hit.id, patch: { toFront: true } });
     } else setSelected(null);
   };
 
   const onMove = (e: RPointerEvent) => {
+    if (active.current === null || e.pointerId !== active.current) return;
+    if (e.pointerType === 'mouse' && e.buttons === 0) return finish(e); // the release happened where we couldn't see it
     const { x, y } = norm(e);
     const now = performance.now();
     if (draft.current) {
@@ -114,6 +140,13 @@ export function Decorate() {
   };
 
   const onUp = (e: RPointerEvent) => {
+    if (e.pointerId !== active.current) return; // another finger lifting: not ours
+    finish(e);
+  };
+
+  /** Ends the current stroke or drag (on release, cancel, lost capture, or a move with no button down). */
+  const finish = (e: RPointerEvent) => {
+    active.current = null;
     if (draft.current) {
       const item = draft.current;
       draft.current = null;
@@ -182,6 +215,7 @@ export function Decorate() {
               onPointerMove={onMove}
               onPointerUp={onUp}
               onPointerCancel={onUp}
+              onLostPointerCapture={onUp}
             >
               <BaseCanvas canvas={base} />
               <canvas ref={decoRef} width={Wd} height={Hd} />

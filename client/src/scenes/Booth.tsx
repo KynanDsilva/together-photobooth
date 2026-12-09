@@ -143,7 +143,7 @@ export function Booth() {
 
   const cutLabel =
     !st.cutoutPref ? 'off'
-      : st.seg === 'loading' ? 'loading…'
+      : st.seg === 'loading' || st.seg === 'off' ? 'loading…'
         : st.seg === 'failed' ? 'unavailable'
           : st.slow ? 'too slow here' : 'on';
 

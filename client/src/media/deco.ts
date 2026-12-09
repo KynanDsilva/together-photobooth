@@ -23,9 +23,9 @@ export const textFont = (t: Pick<TextItem, 's' | 'font'>, W: number) =>
  * Draws the decoration layer onto its own transparent canvas (so the eraser only rubs out
  * decorations, never the photos). Returns sticker keys that weren't loaded yet.
  */
-export function drawDeco(c: CanvasRenderingContext2D, items: DecoItem[], W: number, H: number): StickerKey[] {
+export function drawDeco(c: CanvasRenderingContext2D, items: DecoItem[], W: number, H: number, clear = true): StickerKey[] {
   const missing: StickerKey[] = [];
-  c.clearRect(0, 0, W, H);
+  if (clear) c.clearRect(0, 0, W, H);
   for (const it of items) {
     c.save();
     if (it.type === 'stroke') {

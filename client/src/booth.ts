@@ -96,6 +96,11 @@ class Booth {
   private segTimes: number[] = [];
   private segFrames = 0;
   private triedCpu = false;
+  // While a model is being set up the GPU (or the page) is busy, so live timings say nothing about
+  // this device: speed checks wait until this time (performance.now()).
+  private measurePausedUntil = 0;
+  // A GPU-vs-CPU comparison in progress: the GPU segmenter waits here while CPU is being timed.
+  private gpuTrial: { seg: Segmenters; median: number } | null = null;
   // live cut-out polish: blend masks across frames, and re-fit edges unless this device is too slow
   private steady: Uint8ClampedArray | null = null;
   private refineLive = true;
@@ -201,6 +206,7 @@ class Booth {
    */
   private async loadPhotoSeg() {
     if (this.photoSeg || !this.seg) return;
+    this.measurePausedUntil = Infinity;
     try {
       await this.whenNotShooting();
       const ps = await loadPhotoSegmenter();
@@ -211,7 +217,19 @@ class Booth {
       if (import.meta.env.DEV) console.debug(`detailed photo model on ${ps.delegate}, warmed up in ${(performance.now() - t).toFixed(0)} ms`);
     } catch (e) {
       console.warn('detailed photo model unavailable; photos use the live model', e);
+    } finally {
+      this.pauseMeasuring(3000);
     }
+  }
+
+  /** Ignore live timings for a while (a model just loaded; the first frames after are not typical). */
+  private pauseMeasuring(ms: number) {
+    this.measurePausedUntil = performance.now() + ms;
+    this.segTimes = [];
+    this.workTimes = [];
+  }
+  private get measuring() {
+    return performance.now() >= this.measurePausedUntil;
   }
 
   private async whenNotShooting() {
@@ -224,7 +242,7 @@ class Booth {
     try {
       this.seg = await loadSegmenters(only);
       warmUp(this.seg.image); // photo mode's first run is slow: get it out of the way before any shoot
-      this.segTimes = [];
+      if (this.measurePausedUntil !== Infinity) this.pauseMeasuring(3000);
       this.set({ seg: 'ready' });
       if (import.meta.env.DEV) console.debug(`segmentation on ${this.seg.delegate}`);
     } catch (e) {
@@ -294,7 +312,7 @@ class Booth {
   /** Too much main-thread work per live frame on this device? Do less (one step at a time). */
   private noteWork(ms: number) {
     this.workAll.push(ms);
-    if (!this.cutoutActive || this.lite >= 2) return;
+    if (!this.cutoutActive || this.lite >= 2 || !this.measuring) return;
     this.workTimes.push(ms);
     if (this.workTimes.length < 24) return;
     const sorted = [...this.workTimes].sort((a, b) => a - b);
@@ -307,21 +325,49 @@ class Booth {
 
   /**
    * Too slow for a live preview? A weak or emulated GPU can be far slower than MediaPipe's CPU
-   * (wasm) path, so try that first; only if it is slow too fall back to an uncut live window.
+   * (wasm) path, so time CPU too and keep the faster; only if both are slow fall back to an uncut
+   * live window. Timings taken while a model is being set up are ignored (the GPU is busy then),
+   * and switching never turns the cut-out off in between: the current one keeps running.
    */
   private noteSegTime(ms: number) {
-    if (++this.segFrames <= 5) return; // warm-up frames compile shaders and allocate
+    if (++this.segFrames <= 5 || !this.measuring) return; // warm-up frames compile shaders and allocate
     this.segTimes.push(ms);
-    if (this.segTimes.length > 30) this.segTimes.shift();
-    if (this.segTimes.length < 12) return;
-    const avg = this.segTimes.reduce((a, b) => a + b, 0) / this.segTimes.length;
-    if (avg <= 90) return;
+    if (this.segTimes.length < 24) return;
+    const median = [...this.segTimes].sort((a, b) => a - b)[this.segTimes.length >> 1];
     this.segTimes = [];
-    this.segFrames = 0;
+
+    const trial = this.gpuTrial;
+    if (trial) {
+      // CPU has been timed: keep whichever is faster.
+      this.gpuTrial = null;
+      let best = median;
+      if (trial.median <= median) {
+        this.seg = trial.seg;
+        best = trial.median;
+      }
+      // The live workload just changed; judge the lighter modes afresh at the new speed.
+      this.lite = 0;
+      this.pauseMeasuring(1000);
+      if (import.meta.env.DEV) console.debug(`segmentation: GPU ${trial.median.toFixed(0)} ms, CPU ${median.toFixed(0)} ms; using ${this.seg?.delegate}`);
+      if (best > 90) this.set({ slow: true });
+      return;
+    }
+    if (median <= 90) return;
     if (this.seg?.delegate === 'GPU' && !this.triedCpu) {
       this.triedCpu = true;
-      if (import.meta.env.DEV) console.debug(`GPU segmentation ${avg.toFixed(0)} ms/frame; trying CPU`);
-      void this.loadSeg('CPU');
+      const gpu = this.seg;
+      if (import.meta.env.DEV) console.debug(`GPU segmentation ${median.toFixed(0)} ms/frame; timing CPU too`);
+      loadSegmenters('CPU')
+        .then((cpu) => {
+          if (this.seg !== gpu) return; // turned off/on meanwhile
+          warmUp(cpu.image);
+          this.gpuTrial = { seg: gpu, median };
+          this.seg = cpu;
+          this.steady = null;
+          this.segFrames = 0;
+          this.pauseMeasuring(1000);
+        })
+        .catch(() => this.set({ slow: true }));
     } else this.set({ slow: true });
   }
 
